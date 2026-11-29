@@ -259,7 +259,8 @@ private fun ZoomableImage(item: MediaItem, onZoomChange: (Boolean) -> Unit) {
                             translationX = offset.x; translationY = offset.y
                         }
                 )
-                if (t.quality != PreviewQuality.FULL) QualityBanner(t.quality, Modifier.align(Alignment.Center))
+                val q = t?.quality
+                if (q != null && q != PreviewQuality.FULL) QualityBanner(q, Modifier.align(Alignment.Center))
             }
             else -> Unavailable()
         }
