@@ -43,6 +43,9 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE sizeBytes = :size")
     suspend fun bySize(size: Long): List<MediaItem>
 
+    @Query("SELECT * FROM media_items WHERE hash IN (:hashes)")
+    suspend fun byHashes(hashes: List<String>): List<MediaItem>
+
     @Query("SELECT * FROM media_items WHERE lastSeenScan < :scanId")
     suspend fun notSeenSince(scanId: Long): List<MediaItem>
 

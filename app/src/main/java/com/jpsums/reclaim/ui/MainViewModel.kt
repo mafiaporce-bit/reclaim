@@ -19,6 +19,8 @@ import com.jpsums.reclaim.data.RecoveryStatus
 import com.jpsums.reclaim.data.ScanType
 import com.jpsums.reclaim.data.SourceCategory
 import com.jpsums.reclaim.media.Destination
+import com.jpsums.reclaim.media.DuplicateCleaner
+import com.jpsums.reclaim.media.DuplicateCounts
 import com.jpsums.reclaim.media.ExportManager
 import com.jpsums.reclaim.media.ExportProgress
 import com.jpsums.reclaim.media.ExportSummary
@@ -34,11 +36,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Calendar
 
 sealed interface Screen {
@@ -290,6 +294,150 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             withContext(Dispatchers.Main) { _toast.value = "Restored to your Gallery." }
         }
+    }
+
+    // -------------------------------------------------------------- duplicate clean-up / removal
+
+    val dupPlan: StateFlow<DuplicateCleaner.Plan> = allItems
+        .map { DuplicateCleaner.plan(it) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DuplicateCleaner.Plan())
+
+    /** Set when Android's "Move to Recycle Bin?" approval dialog must be shown. */
+    private val _trashRequest = MutableStateFlow<IntentSender?>(null)
+    val trashRequest = _trashRequest.asStateFlow()
+
+    private val _removing = MutableStateFlow(false)
+    val removing = _removing.asStateFlow()
+
+    private val trashQueue = ArrayDeque<List<MediaItem>>()
+    private var currentChunk: List<MediaItem> = emptyList()
+    private var movedCount = 0
+    private var deletedCount = 0
+    private var failedCount = 0
+
+    data class RemovalPreview(val trashable: List<MediaItem>, val untracked: List<MediaItem>, val skippedInBin: Int, val bytes: Long)
+
+    fun previewFor(items: List<MediaItem>): RemovalPreview {
+        val live = items.filter { !it.trashed }
+        return RemovalPreview(
+            trashable = live.filter { it.contentUri != null },
+            untracked = live.filter { it.contentUri == null },
+            skippedInBin = items.size - live.size,
+            bytes = live.sumOf { it.sizeBytes }
+        )
+    }
+
+    fun selectedItems(): List<MediaItem> {
+        val ids = _selection.value
+        return gallery.value.flat.filter { it.id in ids }
+    }
+
+    /**
+     * Moves [toTrash] to Android's Recycle Bin (Android asks the user to approve) and, only if the
+     * user explicitly agreed, permanently deletes [toDeletePermanently] (files Android does not track).
+     */
+    fun startRemoval(toTrash: List<MediaItem>, toDeletePermanently: List<MediaItem>) {
+        if (ScanManager.isRunning()) { _toast.value = "Wait for the scan to finish first."; return }
+        if (_removing.value) return
+        _removing.value = true
+        movedCount = 0; deletedCount = 0; failedCount = 0
+        trashQueue.clear()
+        toTrash.chunked(400).forEach { trashQueue.addLast(it) }
+        viewModelScope.launch {
+            if (toDeletePermanently.isNotEmpty()) deletePermanently(toDeletePermanently)
+            nextTrashChunk()
+        }
+    }
+
+    private suspend fun deletePermanently(items: List<MediaItem>) = withContext(Dispatchers.IO) {
+        val removed = ArrayList<MediaItem>()
+        for (item in items) {
+            val f = File(item.path)
+            if (f.exists() && f.delete()) { deletedCount++; removed += item } else failedCount++
+        }
+        if (removed.isNotEmpty()) {
+            db.media().deleteIds(removed.map { it.id })
+            recountDuplicates(removed.mapNotNull { it.hash })
+        }
+    }
+
+    private fun nextTrashChunk() {
+        val next = trashQueue.removeFirstOrNull()
+        if (next == null) { finishRemoval(); return }
+        currentChunk = next
+        val ctx = getApplication<Application>()
+        try {
+            val uris = next.mapNotNull { it.contentUri?.let { u -> Uri.parse(u) } }
+            _trashRequest.value = MediaStore.createTrashRequest(ctx.contentResolver, uris, true).intentSender
+        } catch (e: Exception) {
+            failedCount += next.size
+            nextTrashChunk()
+        }
+    }
+
+    fun consumeTrashRequest() { _trashRequest.value = null }
+
+    fun onTrashResult(approved: Boolean) {
+        val chunk = currentChunk
+        currentChunk = emptyList()
+        if (!approved) {
+            trashQueue.clear()
+            finishRemoval(cancelled = true)
+            return
+        }
+        viewModelScope.launch {
+            markTrashed(chunk)
+            movedCount += chunk.size
+            nextTrashChunk()
+        }
+    }
+
+    private suspend fun markTrashed(items: List<MediaItem>) = withContext(Dispatchers.IO) {
+        val ctx = getApplication<Application>()
+        val args = android.os.Bundle().apply { putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE) }
+        val updates = ArrayList<MediaItem>()
+        val gone = ArrayList<Long>()
+        for (item in items) {
+            var newPath: String? = null
+            try {
+                ctx.contentResolver.query(Uri.parse(item.contentUri), arrayOf(MediaStore.MediaColumns.DATA), args, null)?.use { c ->
+                    if (c.moveToFirst()) newPath = c.getString(0)
+                }
+            } catch (e: Exception) {
+            }
+            val p = newPath
+            if (p == null) { gone += item.id; continue }
+            updates += item.copy(
+                path = p, trashed = true, status = RecoveryStatus.RECYCLE_BIN,
+                source = SourceCategory.TRASH, inGalleryIndex = false, duplicateCount = 0
+            )
+        }
+        for (u in updates) {
+            try { db.media().update(u) } catch (e: Exception) { gone += u.id }
+        }
+        if (gone.isNotEmpty()) db.media().deleteIds(gone)
+        recountDuplicates(items.mapNotNull { it.hash })
+    }
+
+    private suspend fun recountDuplicates(hashes: List<String>) {
+        val distinct = hashes.distinct()
+        for (chunk in distinct.chunked(400)) {
+            val rows = db.media().byHashes(chunk)
+            db.media().updateAll(DuplicateCounts.recount(rows))
+        }
+    }
+
+    private fun finishRemoval(cancelled: Boolean = false) {
+        _removing.value = false
+        _trashRequest.value = null
+        _selection.value = emptySet()
+        val parts = mutableListOf<String>()
+        if (movedCount > 0) parts += "$movedCount moved to Recycle Bin (restorable for 30 days)"
+        if (deletedCount > 0) parts += "$deletedCount permanently deleted"
+        if (failedCount > 0) parts += "$failedCount could not be removed"
+        if (cancelled) parts += "you cancelled the rest"
+        _toast.value = if (parts.isEmpty()) "Nothing was removed." else parts.joinToString(" · ")
     }
 
     // -------------------------------------------------------------- filtering

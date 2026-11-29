@@ -20,6 +20,7 @@ import com.jpsums.reclaim.data.RecoveryStatus
 import com.jpsums.reclaim.data.ScanSession
 import com.jpsums.reclaim.data.ScanType
 import com.jpsums.reclaim.data.SourceCategory
+import com.jpsums.reclaim.media.DuplicateCounts
 import com.jpsums.reclaim.media.Hashing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -551,8 +552,7 @@ class ScanEngine(
                     item.copy(hash = h)
                 }
             }
-            val counts = hashed.filter { it.hash != null }.groupingBy { it.hash!! }.eachCount()
-            dao.updateAll(hashed.map { it.copy(duplicateCount = ((it.hash?.let { h -> counts[h] } ?: 1) - 1).coerceAtLeast(0)) })
+            dao.updateAll(DuplicateCounts.recount(hashed))
         }
     }
 

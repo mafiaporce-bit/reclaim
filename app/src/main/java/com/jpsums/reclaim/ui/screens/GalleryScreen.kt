@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PlayCircle
@@ -50,6 +51,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -75,9 +78,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jpsums.reclaim.data.MediaItem
 import com.jpsums.reclaim.data.MediaKind
 import com.jpsums.reclaim.data.RecoveryStatus
 import com.jpsums.reclaim.data.SourceCategory
+import com.jpsums.reclaim.media.DuplicateCleaner
 import com.jpsums.reclaim.media.PreviewQuality
 import com.jpsums.reclaim.scan.ScanState
 import com.jpsums.reclaim.ui.DateRange
@@ -86,12 +91,14 @@ import com.jpsums.reclaim.ui.GalleryData
 import com.jpsums.reclaim.ui.GalleryFilter
 import com.jpsums.reclaim.ui.GalleryPreset
 import com.jpsums.reclaim.ui.GridEntry
+import com.jpsums.reclaim.ui.MainViewModel
 import com.jpsums.reclaim.ui.ResFilter
 import com.jpsums.reclaim.ui.SizeFilter
 import com.jpsums.reclaim.ui.SortOrder
 import com.jpsums.reclaim.ui.components.MediaThumbnail
 import com.jpsums.reclaim.ui.components.StatusBadge
 import com.jpsums.reclaim.ui.components.formatDuration
+import com.jpsums.reclaim.ui.components.formatSize
 import com.jpsums.reclaim.ui.theme.RC
 
 @Composable
@@ -116,11 +123,17 @@ fun GalleryScreen(
     onRecoverToFolder: () -> Unit,
     onDismissExport: () -> Unit,
     onOpenScan: () -> Unit,
-    onScanNow: () -> Unit
+    onScanNow: () -> Unit,
+    dupPlan: DuplicateCleaner.Plan,
+    removing: Boolean,
+    selectedPreview: () -> MainViewModel.RemovalPreview,
+    onRemove: (List<MediaItem>, List<MediaItem>) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(filter.query.isNotEmpty()) }
     var showFilters by remember { mutableStateOf(false) }
     var showDest by remember { mutableStateOf(false) }
+    var showCleanup by remember { mutableStateOf(false) }
+    var removePreview by remember { mutableStateOf<MainViewModel.RemovalPreview?>(null) }
     val selecting = selection.isNotEmpty()
     val gridState = rememberLazyGridState()
 
@@ -187,6 +200,23 @@ fun GalleryScreen(
             "%,d shown · %,d total".format(data.flat.size, data.total),
             color = RC.Text2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
         )
+        if (preset == GalleryPreset.DUPLICATES && !selecting && dupPlan.extraCount > 0) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).clip(RoundedCornerShape(16.dp))
+                    .background(RC.Card).border(1.dp, RC.Accent.copy(alpha = 0.35f), RoundedCornerShape(16.dp)).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("%,d extra copies · %s".format(dupPlan.extraCount, formatSize(dupPlan.bytes)), color = RC.Text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text("${dupPlan.groups} groups. The best copy of each is kept (marked KEEP).", color = RC.Text2, fontSize = 11.sp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = { showCleanup = true }, enabled = !removing && !scan.running,
+                    colors = ButtonDefaults.buttonColors(containerColor = RC.Accent, contentColor = RC.Bg)
+                ) { Text(if (removing) "Working…" else "Clean up") }
+            }
+        }
 
         Box(Modifier.weight(1f)) {
             if (data.flat.isEmpty()) {
@@ -257,6 +287,12 @@ fun GalleryScreen(
                                                 modifier = Modifier.align(Alignment.BottomEnd).clip(RoundedCornerShape(4.dp))
                                                     .background(RC.Warning).padding(horizontal = 3.dp)
                                             )
+                                        } else if (preset == GalleryPreset.DUPLICATES && item.id in dupPlan.keepers) {
+                                            Text(
+                                                "KEEP", color = RC.Bg, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.align(Alignment.BottomEnd).clip(RoundedCornerShape(4.dp))
+                                                    .background(RC.Accent).padding(horizontal = 4.dp)
+                                            )
                                         } else if (item.duplicateCount > 0 && columns < 4) {
                                             Text(
                                                 "×${item.duplicateCount + 1}", color = RC.Bg, fontSize = 9.sp, fontWeight = FontWeight.Bold,
@@ -280,6 +316,9 @@ fun GalleryScreen(
                 ) {
                     IconButton(onClick = onClearSelection) { Icon(Icons.Filled.Close, "Clear", tint = RC.Text) }
                     Text("${selection.size} selected", color = RC.Text, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { removePreview = selectedPreview() }, enabled = !removing && !scan.running) {
+                        Icon(Icons.Filled.DeleteOutline, "Move to Recycle Bin", tint = RC.Error)
+                    }
                     Button(onClick = { showDest = true }, colors = ButtonDefaults.buttonColors(containerColor = RC.Accent, contentColor = RC.Bg)) {
                         Text("Recover selected")
                     }
@@ -296,6 +335,76 @@ fun GalleryScreen(
         onDismiss = { showDest = false }
     )
     if (export != null) ExportDialog(export, onDismissExport)
+    if (showCleanup) RemoveDialog(
+        title = "Clean up duplicates",
+        intro = "One copy of each identical group is kept — the one already in your Gallery when possible (marked KEEP). Only the extra copies are removed.",
+        trashCount = dupPlan.trashable.size, untrackedCount = dupPlan.untracked.size, skipped = 0,
+        onConfirm = { permanent ->
+            showCleanup = false
+            onRemove(dupPlan.trashable, if (permanent) dupPlan.untracked else emptyList())
+        },
+        onDismiss = { showCleanup = false }
+    )
+    removePreview?.let { p ->
+        RemoveDialog(
+            title = "Remove ${selection.size} selected",
+            intro = "Make sure you keep at least one copy of anything you want. RECLAIM never removes anything without your approval.",
+            trashCount = p.trashable.size, untrackedCount = p.untracked.size, skipped = p.skippedInBin,
+            onConfirm = { permanent ->
+                removePreview = null
+                onRemove(p.trashable, if (permanent) p.untracked else emptyList())
+            },
+            onDismiss = { removePreview = null }
+        )
+    }
+}
+
+@Composable
+private fun RemoveDialog(
+    title: String,
+    intro: String,
+    trashCount: Int,
+    untrackedCount: Int,
+    skipped: Int,
+    onConfirm: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var alsoPermanent by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = RC.Card,
+        title = { Text(title) },
+        text = {
+            Column {
+                Text(intro, color = RC.Text2, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                if (trashCount > 0) Text(
+                    "• %,d will move to Android's Recycle Bin. Android asks you to approve, and you can restore them for 30 days (RECLAIM → Recycle Bin).".format(trashCount),
+                    color = RC.Text, fontSize = 13.sp
+                )
+                if (skipped > 0) Text("• $skipped already in the Recycle Bin — skipped.", color = RC.Text2, fontSize = 12.sp)
+                if (untrackedCount > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { alsoPermanent = !alsoPermanent }) {
+                        Checkbox(
+                            checked = alsoPermanent, onCheckedChange = { alsoPermanent = it },
+                            colors = CheckboxDefaults.colors(checkedColor = RC.Error)
+                        )
+                        Text(
+                            "Also PERMANENTLY delete %,d copies in hidden folders. Android can't put these in the Recycle Bin, so this cannot be undone.".format(untrackedCount),
+                            color = RC.Warning, fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(alsoPermanent) }, enabled = trashCount > 0 || (untrackedCount > 0 && alsoPermanent)) {
+                Text("Remove", color = RC.Error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = RC.Text2) } }
+    )
 }
 
 @Composable

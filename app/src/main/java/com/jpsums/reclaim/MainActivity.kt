@@ -73,6 +73,9 @@ private fun ReclaimRoot(vm: MainViewModel) {
     val export by vm.export.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
     val toast by vm.toast.collectAsStateWithLifecycle()
+    val dupPlan by vm.dupPlan.collectAsStateWithLifecycle()
+    val removing by vm.removing.collectAsStateWithLifecycle()
+    val trashRequest by vm.trashRequest.collectAsStateWithLifecycle()
 
     LaunchedEffect(toast) {
         toast?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show(); vm.consumeToast() }
@@ -127,6 +130,21 @@ private fun ReclaimRoot(vm: MainViewModel) {
         if (res.resultCode == Activity.RESULT_OK && item != null) vm.onRestored(item)
     }
 
+    val trashLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        vm.onTrashResult(res.resultCode == Activity.RESULT_OK)
+    }
+    LaunchedEffect(trashRequest) {
+        val sender = trashRequest
+        if (sender != null) {
+            vm.consumeTrashRequest()
+            try {
+                trashLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            } catch (e: Exception) {
+                vm.onTrashResult(false)
+            }
+        }
+    }
+
     fun recoverToFolder(items: List<MediaItem>) {
         exportTargets = items
         treeLauncher.launch(null)
@@ -171,7 +189,11 @@ private fun ReclaimRoot(vm: MainViewModel) {
                 },
                 onDismissExport = vm::dismissExport,
                 onOpenScan = { vm.go(Screen.Scan) },
-                onScanNow = { requestAndScan(ScanType.QUICK) }
+                onScanNow = { requestAndScan(ScanType.QUICK) },
+                dupPlan = dupPlan,
+                removing = removing,
+                selectedPreview = { vm.previewFor(vm.selectedItems()) },
+                onRemove = { trash, permanent -> vm.startRemoval(trash, permanent) }
             )
             Screen.History -> HistoryScreen(history) { vm.back() }
             Screen.Info -> InfoScreen(perm, onBack = { vm.back() }, onGrantAllFiles = ::openAllFilesSetting, onClear = vm::clearResults)
